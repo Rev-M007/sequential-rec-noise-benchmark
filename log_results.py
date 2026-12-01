@@ -127,20 +127,60 @@ def parse_recbole_log(log_path: str) -> Optional[dict]:
 # --------------------------------------------------------------------------- #
 # CSV storage
 # --------------------------------------------------------------------------- #
+def _csv_header(csv_path: str) -> list:
+    """Return the header row of an existing CSV, or [] if missing/unreadable."""
+    if not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
+        return []
+    with open(csv_path, newline="", encoding="utf-8", errors="replace") as f:
+        reader = csv.reader(f)
+        try:
+            return next(reader)
+        except StopIteration:
+            return []
+
+
+def _ensure_compatible_csv(csv_path: str) -> None:
+    """If an existing CSV has the wrong columns (e.g. a hand-made Kaggle file),
+    rename it to ``*.bak`` and start a fresh results file with ``COLUMNS``."""
+    header = _csv_header(csv_path)
+    if not header:
+        return
+    if header == COLUMNS or (header and header[0] == "run_id" and set(COLUMNS).issubset(set(header))):
+        return
+    bak = csv_path + ".bak"
+    n = 1
+    while os.path.exists(bak):
+        bak = f"{csv_path}.bak{n}"
+        n += 1
+    os.replace(csv_path, bak)
+    print(f"[log_results] Incompatible CSV header — moved to {bak} and starting a new file.",
+          flush=True)
+
+
 def _existing_run_ids(csv_path: str) -> set:
     if not os.path.exists(csv_path):
         return set()
-    with open(csv_path, newline="") as f:
-        return {row["run_id"] for row in csv.DictReader(f)}
+    with open(csv_path, newline="", encoding="utf-8", errors="replace") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or "run_id" not in reader.fieldnames:
+            return set()
+        return {row["run_id"] for row in reader if row.get("run_id")}
 
 
 def log_result(csv_path: str, record: Optional[dict]) -> bool:
-    """Append one result row to the CSV. Returns False if skipped (None or duplicate)."""
-    if record is None or record["run_id"] in _existing_run_ids(csv_path):
+    """Append one result row to the CSV. Returns False if skipped (None or duplicate).
+
+    Tolerates an older hand-written CSV without ``run_id`` by backing it up and
+    recreating a file that uses the standard ``COLUMNS`` header.
+    """
+    if record is None:
         return False
     os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
-    is_new = not os.path.exists(csv_path)
-    with open(csv_path, "a", newline="") as f:
+    _ensure_compatible_csv(csv_path)
+    if record["run_id"] in _existing_run_ids(csv_path):
+        return False
+    is_new = not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0
+    with open(csv_path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
         if is_new:
             writer.writeheader()
