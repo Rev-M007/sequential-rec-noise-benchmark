@@ -103,12 +103,20 @@ os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 # Normal imports (safe after the patches above)
 # =============================================================================
 import argparse
+import glob
 import importlib
-from logging import FileHandler, getLogger
+from datetime import datetime
+from logging import FileHandler, StreamHandler, getLogger
 
 import torch
 
-# Full CUDA hardware acceleration on Colab T4 / local GPUs
+# Unbuffered-ish prints on notebooks (Kaggle/Colab).
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+# Full CUDA hardware acceleration on Colab/Kaggle T4 / local GPUs
 if torch.cuda.is_available():
     torch.backends.cudnn.benchmark = True
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -121,7 +129,13 @@ from recbole.quick_start import run_recbole
 from recbole.trainer import Trainer
 from recbole.utils import init_logger, init_seed, set_color
 
-from log_results import DEFAULT_CSV, log_result, parse_dataset_name, parse_recbole_log
+from log_results import (
+    DEFAULT_CSV,
+    METRICS as CSV_METRICS,
+    log_result,
+    parse_dataset_name,
+    parse_recbole_log,
+)
 
 METRICS = ["NDCG", "Recall", "Hit"]
 TOPK = [10, 20]
@@ -165,6 +179,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpu_id", default="0")
     parser.add_argument("--data_path", default="./dataset/")
     parser.add_argument("--results_csv", default=DEFAULT_CSV)
+    parser.add_argument("--show_progress", action="store_true", default=True,
+                        help="Show per-epoch tqdm bars (default on; use --no-show_progress to disable).")
+    parser.add_argument("--no-show_progress", action="store_false", dest="show_progress")
+    parser.add_argument("--enable_amp", action="store_true", default=True,
+                        help="Mixed precision on CUDA (default on; use --no-enable_amp to disable).")
+    parser.add_argument("--no-enable_amp", action="store_false", dest="enable_amp")
     return parser.parse_args()
 
 
@@ -222,6 +242,7 @@ def build_config_dict(args: argparse.Namespace) -> dict:
     else:
         loss_type = args.loss_type or "CE"
 
+    use_amp = bool(args.enable_amp and use_gpu)
     config = {
         # ---- Environment ------------------------------------------------- #
         "data_path": args.data_path,
@@ -230,7 +251,13 @@ def build_config_dict(args: argparse.Namespace) -> dict:
         "gpu_id": args.gpu_id,
         "seed": args.seed,
         "reproducibility": True,
-        "show_progress": False,
+        # Kaggle/Colab: tqdm bars prove an epoch is alive (file logs are often empty).
+        "show_progress": bool(args.show_progress),
+
+        # Cache filtered dataset + split loaders so the slow sequential
+        # data_augmentation is not rebuilt on every run in the same session/disk.
+        "save_dataset": True,
+        "save_dataloaders": True,
 
         # ---- Data (identical for clean and noisy datasets) -------------- #
         "USER_ID_FIELD": "user_id",
@@ -249,6 +276,8 @@ def build_config_dict(args: argparse.Namespace) -> dict:
         "stopping_step": args.stopping_step,
         "eval_step": 1,
         "loss_type": loss_type,
+        "enable_amp": use_amp,
+        "enable_scaler": use_amp,
 
         # ---- Evaluation -------------------------------------------------- #
         "eval_args": {
@@ -309,6 +338,16 @@ def ensure_dataset(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
 
 
+def _ensure_stdout_logging() -> None:
+    """Make sure INFO logs also go to stdout (Kaggle file logs are often empty)."""
+    root = getLogger()
+    if not any(isinstance(h, StreamHandler) and not isinstance(h, FileHandler)
+               for h in root.handlers):
+        handler = StreamHandler(sys.stdout)
+        handler.setLevel(root.level or 20)
+        root.addHandler(handler)
+
+
 def run_custom(args: argparse.Namespace) -> dict:
     """Same steps as RecBole's run_recbole, but for a model class defined in this project.
 
@@ -324,17 +363,21 @@ def run_custom(args: argparse.Namespace) -> dict:
     )
     init_seed(config["seed"], config["reproducibility"])
     init_logger(config)
+    _ensure_stdout_logging()
     logger = getLogger()
     logger.info(config)
 
+    print("[stage] Loading / building dataset (cached after first run)...", flush=True)
     dataset = create_dataset(config)
     logger.info(dataset)
+    print("[stage] Preparing dataloaders (slow the first time)...", flush=True)
     train_data, valid_data, test_data = data_preparation(config, dataset)
 
     init_seed(config["seed"] + config["local_rank"], config["reproducibility"])
     model = model_class(config, train_data._dataset).to(config["device"])
     logger.info(model)
 
+    print("[stage] Training started (tqdm bars = epoch is running)...", flush=True)
     trainer = Trainer(config, model)
     best_valid_score, best_valid_result = trainer.fit(
         train_data, valid_data, saved=True, show_progress=config["show_progress"])
@@ -349,28 +392,64 @@ def run_custom(args: argparse.Namespace) -> dict:
 
 def print_test_results(model: str, dataset: str, test_result: dict) -> None:
     """Print test metrics as a table: one row per metric, one column per K."""
+    test = {str(k).lower(): float(v) for k, v in test_result.items()}
     print("\n" + "=" * 46)
     print(f" Test results: {model} on {dataset}")
     print("=" * 46)
     print(f"  {'Metric':<10}" + "".join(f"{'@' + str(k):>12}" for k in TOPK))
     print("  " + "-" * (10 + 12 * len(TOPK)))
     for metric in METRICS:
-        row = "".join(f"{test_result[f'{metric.lower()}@{k}']:>12.4f}" for k in TOPK)
+        row = "".join(f"{test[f'{metric.lower()}@{k}']:>12.4f}" for k in TOPK)
         print(f"  {metric.upper():<10}{row}")
     print("=" * 46, flush=True)
 
 
 def append_to_csv(args: argparse.Namespace, result: dict) -> None:
-    """Build the CSV row from RecBole's log file (config, epochs) and returned metrics."""
+    """Append metrics to CSV from returned results (works even if RecBole logs are empty).
+
+    On Kaggle, RecBole often creates 0-byte log files, so we never depend on logs
+    for the metric row. Non-empty logs are only used to fill epochs_run / best_epoch.
+    """
+    test = {str(k).lower(): float(v) for k, v in result["test_result"].items()}
+    base, noise_type, noise_level = parse_dataset_name(args.dataset)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    record = {
+        "run_id": f"{args.model}-{args.dataset}-{stamp}",
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "model": args.model,
+        "dataset": args.dataset,
+        "base_dataset": base,
+        "noise_type": noise_type,
+        "noise_level": noise_level,
+        "seed": args.seed,
+        "max_seq_len": args.MAX_ITEM_LIST_LENGTH,
+        "hidden_size": args.embedding_size,
+        "learning_rate": args.learning_rate,
+        "epochs_run": None,
+        "best_epoch": None,
+        "best_valid_score": float(result["best_valid_score"]),
+        **{metric: test.get(metric) for metric in CSV_METRICS},
+    }
+
     log_files = [h.baseFilename for h in getLogger().handlers if isinstance(h, FileHandler)]
-    record = parse_recbole_log(log_files[0]) if log_files else None
-    if record is None:
-        print("Warning: could not read the RecBole log; result not added to the CSV.")
-        return
-    record.update({k: float(v) for k, v in result["test_result"].items()})
-    record["best_valid_score"] = float(result["best_valid_score"])
+    if not log_files:
+        candidates = sorted(
+            glob.glob(os.path.join("log", args.model, "*.log")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        log_files = [p for p in candidates if os.path.getsize(p) > 0][:1]
+    if log_files:
+        parsed = parse_recbole_log(log_files[0])
+        if parsed and parsed.get("model") == args.model and parsed.get("dataset") == args.dataset:
+            for key in ("epochs_run", "best_epoch", "run_id", "timestamp"):
+                if parsed.get(key) is not None:
+                    record[key] = parsed[key]
+
     if log_result(args.results_csv, record):
         print(f"Run appended to {args.results_csv}  (run_id: {record['run_id']})", flush=True)
+    else:
+        print(f"CSV unchanged (duplicate run_id?): {args.results_csv}", flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -381,10 +460,16 @@ def main() -> None:
     device = torch.cuda.get_device_name(int(args.gpu_id)) if torch.cuda.is_available() else "CPU"
     print(f"[device] CUDA available: {torch.cuda.is_available()} -> running on {device}", flush=True)
     print(f"[config] train_batch_size={args.train_batch_size}  "
-          f"eval_batch_size=4096  MAX_ITEM_LIST_LENGTH={args.MAX_ITEM_LIST_LENGTH}",
+          f"eval_batch_size=4096  MAX_ITEM_LIST_LENGTH={args.MAX_ITEM_LIST_LENGTH}  "
+          f"amp={bool(args.enable_amp and torch.cuda.is_available())}  "
+          f"show_progress={args.show_progress}",
           flush=True)
 
+    print("[stage] Ensuring raw dataset files exist...", flush=True)
     ensure_dataset(args)
+    print("[stage] Starting RecBole train/eval "
+          "(first data build can take several minutes; later runs reuse cache)...",
+          flush=True)
     if args.model in CUSTOM_MODELS:
         result = run_custom(args)
     else:
@@ -392,7 +477,7 @@ def main() -> None:
                              config_dict=build_config_dict(args), saved=True)
 
     print_test_results(args.model, args.dataset, result["test_result"])
-    print(f"  Best validation NDCG@10: {result['best_valid_score']:.4f}")
+    print(f"  Best validation NDCG@10: {result['best_valid_score']:.4f}", flush=True)
     append_to_csv(args, result)
 
 
