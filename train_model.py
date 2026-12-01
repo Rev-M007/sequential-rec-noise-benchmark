@@ -174,8 +174,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning_rate", type=float, default=1e-3)
     parser.add_argument("--loss_type", choices=["CE", "BPR"], default=None,
                         help="Override the model's default loss (CE for most models, BPR for Sig4Rec).")
-    parser.add_argument("--stopping_step", type=int, default=10,
-                        help="Early-stopping patience in epochs (validation NDCG@10).")
+    parser.add_argument("--stopping_step", type=int, default=200,
+                        help="Early-stopping patience (default 200 = effectively train all --epochs).")
     parser.add_argument("--gpu_id", default="0")
     parser.add_argument("--data_path", default="./dataset/")
     parser.add_argument("--results_csv", default=DEFAULT_CSV)
@@ -425,7 +425,8 @@ def append_to_csv(args: argparse.Namespace, result: dict) -> None:
         "max_seq_len": args.MAX_ITEM_LIST_LENGTH,
         "hidden_size": args.embedding_size,
         "learning_rate": args.learning_rate,
-        "epochs_run": None,
+        # With stopping_step >= epochs this is the full run length.
+        "epochs_run": args.epochs,
         "best_epoch": None,
         "best_valid_score": float(result["best_valid_score"]),
         **{metric: test.get(metric) for metric in CSV_METRICS},
@@ -446,10 +447,18 @@ def append_to_csv(args: argparse.Namespace, result: dict) -> None:
                 if parsed.get(key) is not None:
                     record[key] = parsed[key]
 
-    if log_result(args.results_csv, record):
-        print(f"Run appended to {args.results_csv}  (run_id: {record['run_id']})", flush=True)
+    csv_path = os.path.abspath(args.results_csv)
+    if log_result(csv_path, record):
+        print(f"Run appended to {csv_path}  (run_id: {record['run_id']})", flush=True)
+        print(f"  ndcg@10={record.get('ndcg@10')}  hit@10={record.get('hit@10')}", flush=True)
+        try:
+            with open(csv_path, encoding="utf-8") as f:
+                n_lines = sum(1 for _ in f)
+            print(f"  CSV now has {max(n_lines - 1, 0)} data row(s).", flush=True)
+        except OSError:
+            pass
     else:
-        print(f"CSV unchanged (duplicate run_id?): {args.results_csv}", flush=True)
+        print(f"CSV unchanged (duplicate run_id?): {csv_path}", flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -461,6 +470,7 @@ def main() -> None:
     print(f"[device] CUDA available: {torch.cuda.is_available()} -> running on {device}", flush=True)
     print(f"[config] train_batch_size={args.train_batch_size}  "
           f"eval_batch_size=4096  MAX_ITEM_LIST_LENGTH={args.MAX_ITEM_LIST_LENGTH}  "
+          f"epochs={args.epochs}  stopping_step={args.stopping_step}  "
           f"amp={bool(args.enable_amp and torch.cuda.is_available())}  "
           f"show_progress={args.show_progress}",
           flush=True)

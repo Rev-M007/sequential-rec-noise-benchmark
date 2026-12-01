@@ -45,22 +45,24 @@ python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_
 %cd sequential-rec-noise-benchmark
 !bash setup_environment.sh
 
-# Faster T4 settings (seq length still >100). First data build is slow; later runs reuse cache.
+# Full 200 epochs (stopping_step=200 disables early stop). Seq length 128 (>100).
+!rm -f /kaggle/working/results.csv
 !python -u train_model.py --model SASRec --dataset ml-1m --gpu_id 0 \
-  --train_batch_size 2048 --MAX_ITEM_LIST_LENGTH 128 --stopping_step 5 \
+  --epochs 200 --stopping_step 200 \
+  --train_batch_size 2048 --MAX_ITEM_LIST_LENGTH 128 \
   --results_csv /kaggle/working/results.csv
 ```
 
 What you should see:
-- `[stage] ...` lines
-- **tqdm progress bars** while an epoch is running
-- `epoch N training [...]` after each epoch
-- `Run appended to /kaggle/working/results.csv`
+- `[config] epochs=200 stopping_step=200 ...`
+- **tqdm bars** `Train 0` … `Train 199`
+- `Run appended to /kaggle/working/results.csv` and `CSV now has N data row(s)`
 
 Speed tips on T4:
 - Prefer `--train_batch_size 2048` (try `4096` if no OOM)
 - Prefer `--MAX_ITEM_LIST_LENGTH 128` (still >100 for dense MovieLens)
 - First run builds/caches dataloaders under `saved/`; later runs are much faster
+- ~200 epochs × ~15s ≈ **50 minutes per model**
 
 ## Run on a local GPU
 
@@ -100,7 +102,8 @@ python inject_noise.py --all
 - Progress bars: **on**
 - Dataset/dataloader cache: **on** (saved under `./saved/`)
 - Metrics: **NDCG@10**, **Recall@10**, **Hit@10** (also @20)
-- Max epochs: 200 (early stopping on validation NDCG@10)
+- Max epochs: **200**
+- Early-stopping patience: **200** (runs all epochs by default; lower `--stopping_step` to stop early)
 
 ## Results
 

@@ -171,20 +171,30 @@ def log_result(csv_path: str, record: Optional[dict]) -> bool:
     """Append one result row to the CSV. Returns False if skipped (None or duplicate).
 
     Tolerates an older hand-written CSV without ``run_id`` by backing it up and
-    recreating a file that uses the standard ``COLUMNS`` header.
+    recreating a file that uses the standard ``COLUMNS`` header. Always writes a
+    full row with every column in ``COLUMNS`` (missing values become empty).
     """
-    if record is None:
+    if record is None or not record.get("run_id"):
         return False
-    os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(csv_path)) or ".", exist_ok=True)
     _ensure_compatible_csv(csv_path)
     if record["run_id"] in _existing_run_ids(csv_path):
         return False
+
+    row = {col: record.get(col, "") for col in COLUMNS}
+    # Keep numeric None as empty string so DictWriter does not write the word None.
+    for col in COLUMNS:
+        if row[col] is None:
+            row[col] = ""
+
     is_new = not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
         if is_new:
             writer.writeheader()
-        writer.writerow(record)
+        writer.writerow(row)
+        f.flush()
+        os.fsync(f.fileno())
     return True
 
 
