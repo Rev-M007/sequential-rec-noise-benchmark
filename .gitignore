@@ -22,6 +22,7 @@ saved/
 # ---- Experiment results (keep folder via .gitkeep; ignore generated files) --
 results/*
 !results/.gitkeep
+!results/results_baseline.csv
 
 # ---- System & editor files ---------------------------------------------------
 .DS_Store
